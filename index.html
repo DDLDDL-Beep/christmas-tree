@@ -120,6 +120,70 @@
     }
   }
 
+  .music-btn {
+    position: absolute;
+    z-index: 3;
+    top: calc(env(safe-area-inset-top, 0px) + 14px);
+    right: calc(env(safe-area-inset-right, 0px) + 14px);
+    width: 38px;
+    height: 38px;
+    display: grid;
+    place-items: center;
+    padding: 0;
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 50%;
+    background: rgba(10, 16, 30, 0.38);
+    color: rgba(228, 241, 255, 0.9);
+    font-family: "Segoe UI", sans-serif;
+    font-size: 17px;
+    line-height: 1;
+    cursor: pointer;
+    -webkit-backdrop-filter: blur(6px);
+    backdrop-filter: blur(6px);
+    transition: transform 0.2s ease, color 0.2s ease, border-color 0.2s ease;
+    -webkit-tap-highlight-color: transparent;
+  }
+
+  .music-btn:hover {
+    transform: scale(1.08);
+  }
+
+  .music-btn.is-off {
+    color: rgba(200, 216, 236, 0.5);
+    border-color: rgba(255, 255, 255, 0.12);
+  }
+
+  .music-btn.is-off::after {
+    content: "";
+    position: absolute;
+    width: 22px;
+    height: 1.5px;
+    border-radius: 2px;
+    background: currentColor;
+    transform: rotate(-38deg);
+  }
+
+  .music-btn:not(.is-off) {
+    color: #ffe6b8;
+    border-color: rgba(255, 214, 150, 0.45);
+    animation: music-pulse 2.8s ease-in-out infinite;
+  }
+
+  .music-btn:focus-visible {
+    outline: 2px solid rgba(160, 205, 255, 0.9);
+    outline-offset: 3px;
+  }
+
+  @keyframes music-pulse {
+    0%,
+    100% {
+      box-shadow: 0 0 0 0 rgba(255, 200, 120, 0);
+    }
+    50% {
+      box-shadow: 0 0 14px 2px rgba(255, 200, 120, 0.28);
+    }
+  }
+
   .photo-layer {
     position: fixed;
     inset: 0;
@@ -281,6 +345,7 @@
   <canvas id="snow" aria-hidden="true"></canvas>
   <h1 class="name">Merry Christmas</h1>
   <p class="hint" id="hint">轻点礼物盒 · 打开一张照片</p>
+  <button class="music-btn is-off" id="musicBtn" type="button" aria-label="背景音乐" aria-pressed="false">♪</button>
 </main>
 
 <div class="photo-layer" id="photoLayer" hidden>
@@ -1273,6 +1338,7 @@
     lastFocus = document.activeElement;
     dismissHint();
     spawnBurst(gift, 52);
+    playChime();
 
     const origin =
       projectWorld(gift.x, GIFT_BASE_Y + gift.s * giftUiScale * 1.15, gift.z) || {
@@ -1492,6 +1558,258 @@
       for (let i = 0; i < gifts.length; i++) gifts[i].hover = false;
       app.style.cursor = "";
     }
+  }
+
+  /* ---------------- Background music ---------------- */
+
+  /*
+   * 背景音乐用同目录的 music.mp3（30 秒，首尾做了淡入淡出，循环播放）。
+   * 想换歌：直接替换 music.mp3 即可；
+   * 想用内置的八音盒合成曲（不依赖音频文件）：把 BGM_SRC 改回 ""。
+   */
+  const BGM_SRC = "music.mp3";
+  const BGM_VOLUME = 0.16;
+  const BGM_BEAT = 0.62;
+
+  // I - vi - IV - V 四个和弦，每小节 4 拍、八分音符琶音
+  const BGM_PROG = [
+    { bass: 48, notes: [60, 64, 67, 72] }, // C
+    { bass: 45, notes: [57, 60, 64, 69] }, // Am
+    { bass: 41, notes: [53, 57, 60, 65] }, // F
+    { bass: 43, notes: [55, 59, 62, 67] } // G
+  ];
+
+  const musicBtn = document.getElementById("musicBtn");
+
+  let bgmAudio = null;
+  let bgmCtx = null;
+  let bgmBus = null;
+  let fxCtx = null;
+  let fxBus = null;
+  let bgmTimer = 0;
+  let bgmNextTime = 0;
+  let bgmStep = 0;
+  let bgmOn = false;
+  let bgmMuted = false;
+
+  try {
+    bgmMuted = window.localStorage.getItem("bgmMuted") === "1";
+  } catch (err) {
+    bgmMuted = false;
+  }
+
+  function bgmUpdateButton() {
+    if (!musicBtn) return;
+    musicBtn.classList.toggle("is-off", !bgmOn);
+    musicBtn.setAttribute("aria-pressed", bgmOn ? "true" : "false");
+    musicBtn.setAttribute("aria-label", bgmOn ? "关闭背景音乐" : "播放背景音乐");
+  }
+
+  function makeImpulse(ctx, seconds, decay) {
+    const rate = ctx.sampleRate;
+    const len = Math.floor(rate * seconds);
+    const buf = ctx.createBuffer(2, len, rate);
+    for (let c = 0; c < 2; c++) {
+      const data = buf.getChannelData(c);
+      for (let i = 0; i < len; i++) {
+        data[i] = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay);
+      }
+    }
+    return buf;
+  }
+
+  // 八音盒音色：基频 + 八度泛音 + 低八度垫音，指数衰减
+  function playBell(ctx, bus, midi, when, length, gainScale) {
+    if (!ctx || !bus) return;
+
+    const freq = 440 * Math.pow(2, (midi - 69) / 12);
+    const dur = Math.max(0.55, length);
+    const g = gainScale === undefined ? 1 : gainScale;
+    const partials = [
+      { mul: 1, amp: 0.5 * g, decay: dur },
+      { mul: 2.004, amp: 0.11 * g, decay: dur * 0.45 },
+      { mul: 0.5, amp: 0.13 * g, decay: dur * 1.25 }
+    ];
+
+    for (let i = 0; i < partials.length; i++) {
+      const p = partials[i];
+      const osc = ctx.createOscillator();
+      osc.type = "sine";
+      osc.frequency.value = freq * p.mul;
+
+      const env = ctx.createGain();
+      env.gain.setValueAtTime(0.0001, when);
+      env.gain.exponentialRampToValueAtTime(Math.max(0.0002, p.amp), when + 0.014);
+      env.gain.exponentialRampToValueAtTime(0.0001, when + p.decay);
+
+      osc.connect(env);
+      env.connect(bus);
+      osc.start(when);
+      osc.stop(when + p.decay + 0.06);
+    }
+  }
+
+  function bgmSchedule() {
+    if (!bgmCtx || !bgmOn) return;
+
+    const pattern = [1, 2, 3, 4, 3, 2, 3];
+
+    while (bgmNextTime < bgmCtx.currentTime + 0.9) {
+      const chord = BGM_PROG[Math.floor(bgmStep / 8) % BGM_PROG.length];
+      const step = bgmStep % 8;
+
+      if (step === 0) {
+        playBell(bgmCtx, bgmBus, chord.bass, bgmNextTime, BGM_BEAT * 3, 0.85);
+      } else {
+        playBell(
+          bgmCtx, bgmBus,
+          chord.notes[pattern[step - 1] - 1],
+          bgmNextTime, BGM_BEAT * 1.7, 0.9
+        );
+      }
+
+      bgmNextTime += BGM_BEAT * 0.5;
+      bgmStep++;
+    }
+  }
+
+  function bgmStartSynth() {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+
+    if (!bgmCtx) {
+      bgmCtx = new AC();
+
+      const lp = bgmCtx.createBiquadFilter();
+      lp.type = "lowpass";
+      lp.frequency.value = 2400;
+
+      bgmBus = bgmCtx.createGain();
+      bgmBus.gain.value = 0.0001;
+      bgmBus.connect(lp);
+      lp.connect(bgmCtx.destination);
+
+      const conv = bgmCtx.createConvolver();
+      conv.buffer = makeImpulse(bgmCtx, 1.8, 2.4);
+      const wet = bgmCtx.createGain();
+      wet.gain.value = 0.3;
+      lp.connect(conv);
+      conv.connect(wet);
+      wet.connect(bgmCtx.destination);
+    }
+
+    if (bgmCtx.state === "suspended") bgmCtx.resume();
+
+    const now = bgmCtx.currentTime;
+    bgmBus.gain.cancelScheduledValues(now);
+    bgmBus.gain.setValueAtTime(Math.max(0.0001, bgmBus.gain.value), now);
+    bgmBus.gain.linearRampToValueAtTime(BGM_VOLUME, now + 2.4);
+
+    bgmNextTime = now + 0.12;
+    bgmStep = 0;
+    clearInterval(bgmTimer);
+    bgmTimer = window.setInterval(bgmSchedule, 120);
+    bgmSchedule();
+  }
+
+  function bgmStart() {
+    if (bgmOn) return;
+    bgmOn = true;
+
+    if (BGM_SRC) {
+      if (!bgmAudio) {
+        bgmAudio = new Audio(BGM_SRC);
+        bgmAudio.loop = true;
+        bgmAudio.volume = 0.55;
+        bgmAudio.addEventListener("error", () => {
+          bgmAudio = null;
+          bgmStartSynth();
+        });
+      }
+      const playing = bgmAudio.play();
+      if (playing && playing.catch) playing.catch(() => {});
+    } else {
+      bgmStartSynth();
+    }
+
+    bgmUpdateButton();
+  }
+
+  function bgmStop() {
+    if (!bgmOn) return;
+    bgmOn = false;
+
+    if (bgmAudio) bgmAudio.pause();
+
+    if (bgmCtx && bgmBus) {
+      const now = bgmCtx.currentTime;
+      bgmBus.gain.cancelScheduledValues(now);
+      bgmBus.gain.setValueAtTime(Math.max(0.0001, bgmBus.gain.value), now);
+      bgmBus.gain.linearRampToValueAtTime(0.0001, now + 0.5);
+    }
+
+    clearInterval(bgmTimer);
+    bgmTimer = 0;
+    bgmUpdateButton();
+  }
+
+  function bgmToggle() {
+    if (bgmOn) bgmStop();
+    else bgmStart();
+
+    bgmMuted = !bgmOn;
+    try {
+      window.localStorage.setItem("bgmMuted", bgmMuted ? "1" : "0");
+    } catch (err) {
+      /* 忽略隐私模式下的报错 */
+    }
+  }
+
+  // 开礼物时的一串小铃铛（用文件当背景音乐时，这里单独建一个音效通道）
+  function playChime() {
+    if (!bgmOn) return;
+
+    let ctx = bgmCtx;
+    let bus = bgmBus;
+
+    if (!ctx) {
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      if (!fxCtx) {
+        fxCtx = new AC();
+        fxBus = fxCtx.createGain();
+        fxBus.gain.value = 0.34;
+        fxBus.connect(fxCtx.destination);
+      }
+      if (fxCtx.state === "suspended") fxCtx.resume();
+      ctx = fxCtx;
+      bus = fxBus;
+    }
+
+    const t = ctx.currentTime + 0.03;
+    const notes = [84, 88, 91, 96];
+    for (let i = 0; i < notes.length; i++) {
+      playBell(ctx, bus, notes[i], t + i * 0.07, 0.8, 0.5);
+    }
+  }
+
+  // 浏览器要求先有用户操作才能出声：第一次点击/触摸时自动开始
+  function bgmFirstGesture(event) {
+    if (musicBtn && event.target && musicBtn.contains(event.target)) return;
+    window.removeEventListener("pointerdown", bgmFirstGesture, true);
+    window.removeEventListener("keydown", bgmFirstGesture, true);
+    if (!bgmMuted) bgmStart();
+    else bgmUpdateButton();
+  }
+
+  if (musicBtn) {
+    musicBtn.addEventListener("click", (event) => {
+      event.stopPropagation();
+      bgmToggle();
+    });
+    window.addEventListener("pointerdown", bgmFirstGesture, true);
+    window.addEventListener("keydown", bgmFirstGesture, true);
+    bgmUpdateButton();
   }
 
   /* ---------------- Snow ---------------- */
